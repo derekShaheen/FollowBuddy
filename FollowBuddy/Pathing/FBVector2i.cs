@@ -4,9 +4,7 @@ using System.Numerics;
 
 namespace FollowBuddy.Pathing
 {
-    /// <summary>
-    /// Integer 2D vector
-    /// </summary>
+    /// <summary>Integer 2D vector.</summary>
     public struct FBVector2i : IEquatable<FBVector2i>
     {
         public int X;
@@ -15,42 +13,21 @@ namespace FollowBuddy.Pathing
         public static FBVector2i Zero { get; } = new FBVector2i(0, 0);
         public static FBVector2i One { get; } = new FBVector2i(1, 1);
 
-        public FBVector2i(int x, int y)
-        {
-            X = x; Y = y;
-        }
+        public FBVector2i(int x, int y) { X = x; Y = y; }
 
-        public int Length()
-        {
-            return (int)Math.Sqrt(LengthSqr());
-        }
+        public int Length() => (int)Math.Sqrt(LengthSqr());
+        public int LengthSqr() => X * X + Y * Y;
 
-        public int LengthSqr()
-        {
-            return X * X + Y * Y;
-        }
-
-        public void Normalize()
-        {
-            int len = Length();
-            Divide(ref this, len, out this);
-        }
-
-        public FBVector2i Normalized()
-        {
-            FBVector2i result = this;
-            result.Normalize();
-            return result;
-        }
+        public void Normalize() { int len = Length(); Divide(ref this, len, out this); }
+        public FBVector2i Normalized() { var r = this; r.Normalize(); return r; }
 
         public int Distance(FBVector2i v) => Distance(ref this, ref v);
         public float DistanceF(FBVector2i v) => DistanceF(ref this, ref v);
         public int Distance(ref FBVector2i v) => Distance(ref this, ref v);
         public int DistanceSqr(FBVector2i v) => DistanceSqr(ref this, ref v);
-        public int DistanceSqr(ref FBVector2i v) => DistanceSqr(ref this, ref v);
 
         public Vector2 ToVector2() => new Vector2(X, Y);
-        public static implicit operator Vector2(FBVector2i vector) => vector.ToVector2();
+        public static implicit operator Vector2(FBVector2i v) => v.ToVector2();
 
         public bool Equals(FBVector2i other) => Equals(ref this, ref other);
         public bool Equals(ref FBVector2i other) => Equals(ref this, ref other);
@@ -59,14 +36,8 @@ namespace FollowBuddy.Pathing
         public static bool operator ==(FBVector2i ls, FBVector2i rs) => Equals(ref ls, ref rs);
         public static bool operator !=(FBVector2i ls, FBVector2i rs) => !Equals(ref ls, ref rs);
 
-        public override bool Equals(object obj)
-        {
-            if (obj is null) return false;
-            return obj is FBVector2i v && Equals(v);
-        }
-
+        public override bool Equals(object obj) => obj is FBVector2i v && Equals(v);
         public override int GetHashCode() => (X.GetHashCode() * 397) ^ Y.GetHashCode();
-
         public override string ToString() => string.Format(CultureInfo.InvariantCulture, "{{{0}, {1}}}", X, Y);
 
         public static FBVector2i operator +(FBVector2i ls, FBVector2i rs) { Add(ref ls, ref rs, out var r); return r; }
@@ -86,8 +57,19 @@ namespace FollowBuddy.Pathing
         public static void Divide(ref FBVector2i v1, ref FBVector2i v2, out FBVector2i result) => result = new FBVector2i(v1.X / v2.X, v1.Y / v2.Y);
         public static void Divide(ref FBVector2i v1, float divisor, out FBVector2i result) => Multiply(ref v1, 1f / divisor, out result);
 
-        public static int Distance(ref FBVector2i v1, ref FBVector2i v2) => (int)Math.Sqrt(DistanceSqr(ref v1, ref v2));
-        public static float DistanceF(ref FBVector2i v1, ref FBVector2i v2) => (float)Math.Sqrt(DistanceSqr(ref v1, ref v2));
+        public static int Distance(ref FBVector2i v1, ref FBVector2i v2)
+        {
+            int dx = v1.X - v2.X;
+            int dy = v1.Y - v2.Y;
+            return (int)Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        public static float DistanceF(ref FBVector2i v1, ref FBVector2i v2)
+        {
+            int dx = v1.X - v2.X;
+            int dy = v1.Y - v2.Y;
+            return (float)Math.Sqrt(dx * dx + dy * dy);
+        }
 
         public static int DistanceSqr(ref FBVector2i v1, ref FBVector2i v2)
         {

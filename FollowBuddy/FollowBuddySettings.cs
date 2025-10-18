@@ -2,30 +2,32 @@
 
 public sealed class FollowBuddySettings : IPSettings
 {
+    // Floating window visibility
+    public bool EnableWindow = true;
+
+    // Follow toggle & hotkey
     public bool FollowActive = false;
+    public int ToggleKeyVK = 0x75;     // F6 default
 
     // Follow behavior
-    public float FollowDistance = 10f; // in PoE pixel-grid cells
-    public int AvoidanceRadius = 8;  // hazard radius (in pixel-grid)
+    public float FollowDistance = 10f;     // pixel-grid cells
+    public float StopRadiusMult = 0.6f;    // × GridSize
+
+    public int AvoidanceRadius = 8;
     public bool RequireLargeMapVisible = true;
 
-    // PathFinder
+    // Pathfinder
     public int PathGridSize = 8;
 
-    // Keyboard cadence
+    // Input cadence
     public int KeyRepeatMs = 70;
     public int KeyJitterMs = 10;
 
-    // Toggle hotkey
-    public int ToggleKeyVK = 0x75;     // F6 default
-
-    // Debug
+    // Debug/perf
     public bool ShowDebugPath = true;
-
-    // Window (floating UI) control + persisted position
-    public bool ShowWindow = true;
-    public float WindowPosX = 30f;
-    public float WindowPosY = 180f;
+    public bool SmoothDebugPath = true;
+    public bool ShowPerfOverlay = false;
+    public bool PreviewOnly = false;
 
     // UX/debug message
     public string StatusMessage = "";

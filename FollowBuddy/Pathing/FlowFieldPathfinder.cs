@@ -8,7 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using GameHelper.RemoteObjects.States.InGameStateObjects;
 
-namespace FollowBuddy
+namespace FollowBuddy.Pathing
 {
     /// <summary>
     /// Per-target reverse Dijkstra ("flow field"). Builds a compact direction grid (byte[,])
@@ -48,7 +48,7 @@ namespace FollowBuddy
                     int bi = rowStart + (x >> 1);
                     if ((uint)bi >= (uint)data.Length) { continue; }
                     byte b = data[bi];
-                    int val = ((x & 1) == 0) ? (b & 0xF) : ((b >> 4) & 0xF);
+                    int val = (x & 1) == 0 ? b & 0xF : b >> 4 & 0xF;
                     walkable[y, x] = val > 0;
                 }
             }
@@ -121,7 +121,7 @@ namespace FollowBuddy
                 outPath.Add(new Vector2(cx, cy));
             }
 
-            return (cx == target.x && cy == target.y);
+            return cx == target.x && cy == target.y;
         }
 
         private bool InBounds(int x, int y) => (uint)x < (uint)width && (uint)y < (uint)height;

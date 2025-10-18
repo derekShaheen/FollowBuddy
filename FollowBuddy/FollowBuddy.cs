@@ -1,14 +1,13 @@
 ﻿// FollowBuddy/FollowBuddy.cs
-// Gamehelper2 plugin: follow a selected party member using PathFinder (coarse grid),
-// drive movement via W/A/S/D with randomized cadence, avoid monsters, movable UI.
-// ALWAYS computes/draws debug path if ShowDebugPath is ON (even when FollowActive is OFF).
-// Up/Down is hardcoded inverted (Y-down).
-// Robust area-change detection that only rebuilds when valid metadata actually changes.
-// Adds: stop-near-destination, stuck detection + unstick wiggle, show/hide movable window.
-// NEW: persist selected follow target across area changes with a grace period to re-detect them.
+// Pathing via coarse A* grid; WASD driving with hard-inverted Y mapping.
+// ALWAYS draws path when ShowDebugPath is true (even if FollowActive is false).
+// Fixes:
+//  - DrawSettings no longer creates its own window (renders in host settings panel).
+//  - Toggle hotkey (VK) added with proper edge detection, releases keys on OFF.
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics;
@@ -19,7 +18,7 @@ using GameHelper.CoroutineEvents;
 using GameHelper.Plugin;
 using GameHelper.RemoteEnums;
 using GameHelper.RemoteEnums.Entity;
-using GameHelper.RemoteObjects;                    // Entity
+using GameHelper.RemoteObjects; // Entity
 using GameHelper.RemoteObjects.Components;
 using GameHelper.RemoteObjects.States.InGameStateObjects;
 using GameHelper.Utils;
@@ -35,50 +34,44 @@ namespace FollowBuddy
         private ActiveCoroutine followLoop;
         private PathFinder pathfinder;
 
-        // UI state (persisted in settings)
-        private Vector2 floatingPos;
+        // Floating UI (in-game) state
+        private Vector2 floatingPos = new(30, 180);
         private bool posSet;
         private string selectedName = string.Empty;
-        // Window positioning control
-        private bool _applyNextPos = true;     // set initial position once
-        private bool _prevShowWindow = false;  // track toggle edge
+        private string lockedEntityName = string.Empty;
 
-        // Keyboard cadence
+        // Input cadence
         private DateTime nextInputUtc = DateTime.MinValue;
-        private readonly Random rng = new Random();
+        private IInputDriver input;
 
-        // Held keys
+        // Held keys (atomic updates)
         private readonly HashSet<ushort> heldScancodes = new();
 
-        // Monster hazard (pixel-grid)
-        private readonly HashSet<(int x, int y)> hazard = new();
-
-        // Debug path (pixel-grid)
+        // Debug
         private readonly List<Vector2> _debugPathPix = new();
         private Vector2 _debugDrivePix = Vector2.Zero;
 
-        // Hotkey edge
-        private bool prevToggleDown = false;
+        // Hazard (pixel-grid)
+        private readonly HashSet<(int x, int y)> hazardPix = new();
 
-        // Area-change fingerprint (only rebuild when these VALID values change)
+        // Area-change fingerprint
         private string _lastAreaId = "";
         private int _lastBytesPerRow = -1;
         private int _lastWalkableLen = -1;
         private int _lastGridSizeUsed = -1;
 
-        // --- Stuck detection / unstick ---
-        private Vector2 _sampleLastPix = Vector2.Zero;
-        private DateTime _sampleNextCheckUtc = DateTime.MinValue;
-        private int _stuckTicks = 0;             // consecutive "no move" samples while trying to move
-        private bool _unstickActive = false;
-        private DateTime _unstickUntilUtc = DateTime.MinValue;
-        private DateTime _unstickPhaseSwapUtc = DateTime.MinValue;
-        private (bool W, bool A, bool S, bool D) _unstickPhase1, _unstickPhase2;
+        // Perf
+        private readonly Stopwatch perfSw = new();
+        private float perfLastBuildMs = 0f;
 
-        // Persist follow target across area changes
-        private DateTime _graceUntilUtc = DateTime.MinValue; // while waiting for same-named player to appear
+        // Hotkey edge
+        private bool _prevToggleDown = false;
 
-        // Config paths
+        // Win32 hotkey read
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        // Config
         private string ConfigDir => Path.Combine(this.DllDirectory, "config");
         private string ConfigPath => Path.Combine(ConfigDir, "followbuddy.json");
 
@@ -96,11 +89,7 @@ namespace FollowBuddy
             }
             catch { /* ignore */ }
 
-            // Initialize window position from settings
-            floatingPos = new Vector2(Settings.WindowPosX, Settings.WindowPosY);
-            if (floatingPos == Vector2.Zero)
-                floatingPos = new Vector2(30, 180);
-
+            input = Settings.PreviewOnly ? new PreviewInputDriver() : new Win32InputDriver();
             followLoop = CoroutineHandler.Start(FollowLoop());
         }
 
@@ -112,7 +101,7 @@ namespace FollowBuddy
             ReleaseAllHeldKeys();
 
             pathfinder = null;
-            hazard.Clear();
+            hazardPix.Clear();
             _debugPathPix.Clear();
             _debugDrivePix = Vector2.Zero;
 
@@ -120,17 +109,24 @@ namespace FollowBuddy
             _lastBytesPerRow = -1;
             _lastWalkableLen = -1;
             _lastGridSizeUsed = -1;
-
-            _unstickActive = false;
-            _stuckTicks = 0;
-            _graceUntilUtc = DateTime.MinValue;
+            _prevToggleDown = false;
         }
 
+        // ===== Settings pane (no window here) =====
         public override void DrawSettings()
         {
-            ImGui.TextDisabled("FollowBuddy Settings");
+            // These controls render inside GameHelper's global settings window
+            ImGui.TextDisabled("FollowBuddy");
 
-            ImGui.Checkbox("Follow Active (default on load)", ref Settings.FollowActive);
+            // Global options
+            ImGui.Checkbox("Enable Floating Window", ref Settings.EnableWindow);
+            ImGui.SameLine();
+            if (ImGui.Button("Reset Floating Pos")) { floatingPos = new(30, 180); posSet = false; }
+
+            // Toggle hotkey + current state
+            ImGui.Checkbox("Follow Active", ref Settings.FollowActive);
+            ImGui.SameLine();
+            ImGui.TextDisabled("(Use hotkey to toggle quickly)");
 
             int vk = Settings.ToggleKeyVK;
             if (ImGui.BeginCombo("Toggle Hotkey", $"VK 0x{vk:X2}"))
@@ -146,20 +142,25 @@ namespace FollowBuddy
             }
             ImGuiHelper.ToolTip("Edge-triggered with GetAsyncKeyState; default F6 (VK_F6=0x75).");
 
+            // Follow behaviour
             ImGui.SliderFloat("Follow Distance (grid)", ref Settings.FollowDistance, 3f, 40f);
+            ImGui.SliderFloat("Stop Radius Mult", ref Settings.StopRadiusMult, 0.4f, 1.5f);
             ImGui.SliderInt("Avoid Monsters Radius", ref Settings.AvoidanceRadius, 0, 18);
-            ImGui.Checkbox("Require Large Map Visible (for movement only)", ref Settings.RequireLargeMapVisible);
-            ImGui.SliderInt("Path Grid Size (cells)", ref Settings.PathGridSize, 4, 24);
-            ImGuiHelper.ToolTip("Coarser grid builds faster but less precise. 8–12 is a good default.");
+            ImGui.Checkbox("Require Large Map Visible (movement only)", ref Settings.RequireLargeMapVisible);
 
+            // Pathfinder
+            ImGui.SliderInt("Path Grid Size (cells)", ref Settings.PathGridSize, 4, 24);
+
+            // Keyboard cadence
             ImGui.SliderInt("Key Refresh (ms)", ref Settings.KeyRepeatMs, 30, 200);
             ImGui.SliderInt("Key Jitter (±ms)", ref Settings.KeyJitterMs, 0, 25);
 
+            // Debug & perf
             ImGui.Separator();
-            ImGui.Checkbox("Show Debug Path (always compute/draw)", ref Settings.ShowDebugPath);
-
-            ImGui.Separator();
-            ImGui.Checkbox("Show FollowBuddy Window", ref Settings.ShowWindow);
+            ImGui.Checkbox("Show Debug Path (always)", ref Settings.ShowDebugPath);
+            ImGui.Checkbox("Smooth Debug Path", ref Settings.SmoothDebugPath);
+            ImGui.Checkbox("Perf Overlay", ref Settings.ShowPerfOverlay);
+            ImGui.Checkbox("Preview Input (no keys)", ref Settings.PreviewOnly);
 
             ImGui.Separator();
             if (ImGui.Button("Save Settings Now"))
@@ -186,143 +187,128 @@ namespace FollowBuddy
             }
         }
 
+        // ===== Floating in-game UI =====
         public override void DrawUI()
         {
-            if (Core.States.GameCurrentState is not (GameStateTypes.InGameState or GameStateTypes.EscapeState))
-                return;
-
-            HandleToggleHotkey();
-
-            // Track ShowWindow toggle edge so we re-apply saved pos when it turns on
-            if (Settings.ShowWindow != _prevShowWindow)
+            // Floating window can be toggled independently
+            if (Settings.EnableWindow)
             {
-                if (Settings.ShowWindow) _applyNextPos = true;
-                _prevShowWindow = Settings.ShowWindow;
-            }
+                if (!posSet) ImGui.SetNextWindowPos(floatingPos, ImGuiCond.Appearing);
+                else ImGui.SetNextWindowPos(floatingPos, ImGuiCond.Once);
 
-            if (Settings.ShowWindow)
-            {
-                // Only apply the saved position once (don’t fight the user’s drag)
-                if (_applyNextPos)
+                ImGui.SetNextWindowBgAlpha(0.92f);
+                ImGui.Begin("Follow Buddy", ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse);
                 {
-                    ImGui.SetNextWindowPos(floatingPos, ImGuiCond.Once);
-                    _applyNextPos = false;
-                }
-
-                ImGui.SetNextWindowBgAlpha(0.85f);
-                if (ImGui.Begin("Follow Buddy", ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoCollapse))
-                {
-                    // If the user drags the window, record the new position immediately
                     var cur = ImGui.GetWindowPos();
-                    if (cur != floatingPos)
-                    {
-                        floatingPos = cur;
-                        Settings.WindowPosX = floatingPos.X;
-                        Settings.WindowPosY = floatingPos.Y;
-                        posSet = true; // optional legacy flag, safe to keep
-                    }
+                    if (cur != floatingPos) { floatingPos = cur; posSet = true; }
 
-                    // ... (rest of your window contents stay the same)
+                    // Party selector
                     var partyNames = GetPartyNames(excludeSelf: true);
-                    if (partyNames.Count == 0)
+                    string shown = partyNames.FirstOrDefault(n => n == selectedName) ?? (partyNames.Count > 0 ? partyNames[0] : "(none)");
+                    if (ImGui.BeginCombo("Party Member", shown))
                     {
-                        ImGui.TextDisabled("No party members detected.");
-                    }
-                    else
-                    {
-                        if (string.IsNullOrWhiteSpace(selectedName))
-                            selectedName = partyNames[0];
-
-                        string shown = partyNames.Contains(selectedName, StringComparer.OrdinalIgnoreCase)
-                            ? selectedName
-                            : partyNames[0];
-
-                        if (ImGui.BeginCombo("Party Member", shown))
+                        for (int i = 0; i < partyNames.Count; i++)
                         {
-                            foreach (var nm in partyNames)
+                            bool isSel = partyNames[i] == selectedName;
+                            if (ImGui.Selectable(partyNames[i], isSel))
                             {
-                                bool isSel = nm.Equals(selectedName, StringComparison.OrdinalIgnoreCase);
-                                if (ImGui.Selectable(nm, isSel)) selectedName = nm;
-                                if (isSel) ImGui.SetItemDefaultFocus();
+                                selectedName = partyNames[i];
+                                lockedEntityName = selectedName;
                             }
-                            ImGui.EndCombo();
+                            if (isSel) ImGui.SetItemDefaultFocus();
                         }
+                        ImGui.EndCombo();
                     }
 
-                    ImGui.SliderFloat("Follow Distance (grid)", ref Settings.FollowDistance, 3f, 40f);
-                    ImGui.SliderInt("Avoid Monsters Radius", ref Settings.AvoidanceRadius, 0, 18);
-                    ImGui.Checkbox("Require Large Map Visible (for movement only)", ref Settings.RequireLargeMapVisible);
-                    ImGui.SliderInt("Path Grid Size (cells)", ref Settings.PathGridSize, 4, 24);
-                    ImGui.SliderInt("Key Refresh (ms)", ref Settings.KeyRepeatMs, 30, 200);
-                    ImGui.SliderInt("Key Jitter (±ms)", ref Settings.KeyJitterMs, 0, 25);
-                    ImGui.Checkbox("Show Debug Path (always compute/draw)", ref Settings.ShowDebugPath);
-
-                    ImGui.Separator();
                     ImGui.Checkbox("Follow Active", ref Settings.FollowActive);
+                    ImGui.SameLine();
+                    ImGui.TextDisabled("(Hotkey toggles too)");
+
+                    ImGui.Checkbox("Show Debug Path", ref Settings.ShowDebugPath);
+                    ImGui.SameLine();
+                    ImGui.TextDisabled(Settings.StatusMessage ?? "");
                 }
                 ImGui.End();
             }
 
-            // --- Draw Debug Path Overlay (independent of FollowActive) ---
+            // Always draw debug path if enabled (independent of window)
             if (Settings.ShowDebugPath && _debugPathPix.Count > 1)
             {
                 try
                 {
                     var ig = Core.States.InGameStateObject;
+                    if (ig?.CurrentAreaInstance == null || ig?.CurrentWorldInstance == null) return;
+
                     var area = ig.CurrentAreaInstance;
                     var player = area.Player;
 
-                    if (player.TryGetComponent<Render>(out var pRender))
+                    if (!player.TryGetComponent<Render>(out var pRender))
+                        return;
+
+                    float z = pRender.WorldPosition.Z;
+                    float w2g = area.WorldToGridConvertor;
+                    var dl = ImGui.GetBackgroundDrawList();
+
+                    uint lineColor = ImGui.ColorConvertFloat4ToU32(new Vector4(0.0f, 0.9f, 1.0f, 0.9f));
+                    uint nodeColor = ImGui.ColorConvertFloat4ToU32(new Vector4(1.0f, 1.0f, 0.0f, 0.90f));
+                    uint driveColor = ImGui.ColorConvertFloat4ToU32(new Vector4(1.0f, 0.4f, 0.2f, 0.95f));
+
+                    Vector2 ToScreen(Vector2 pix)
                     {
-                        float z = pRender.WorldPosition.Z; // use player's current Z for projection
-                        float w2g = area.WorldToGridConvertor;
-                        var dl = ImGui.GetBackgroundDrawList();
+                        var wp = new StdTuple3D<float> { X = pix.X * w2g, Y = pix.Y * w2g, Z = z };
+                        var sp = ig.CurrentWorldInstance.WorldToScreen(wp, z);
+                        return new Vector2(sp.X, sp.Y);
+                    }
 
-                        uint lineColor = ImGui.ColorConvertFloat4ToU32(new Vector4(0.0f, 0.9f, 1.0f, 0.9f));
-                        uint nodeColor = ImGui.ColorConvertFloat4ToU32(new Vector4(1.0f, 1.0f, 0.0f, 0.90f));
-                        uint driveColor = ImGui.ColorConvertFloat4ToU32(new Vector4(1.0f, 0.4f, 0.2f, 0.95f));
+                    IEnumerable<Vector2> segments = _debugPathPix;
+                    if (Settings.SmoothDebugPath && _debugPathPix.Count >= 4)
+                        segments = CatmullRom(_debugPathPix, 8);
 
-                        Vector2 ToScreen(Vector2 pix)
-                        {
-                            var wp = new StdTuple3D<float> { X = pix.X * w2g, Y = pix.Y * w2g, Z = z };
-                            var sp = ig.CurrentWorldInstance.WorldToScreen(wp, z);
-                            return new Vector2(sp.X, sp.Y);
-                        }
+                    Vector2? prev = null;
+                    foreach (var p in segments)
+                    {
+                        var cur = ToScreen(p);
+                        if (prev is Vector2 q) dl.AddLine(q, cur, lineColor, 2.0f);
+                        prev = cur;
+                    }
 
-                        var prev = ToScreen(_debugPathPix[0]);
-                        for (int i = 1; i < _debugPathPix.Count; i++)
-                        {
-                            var cur = ToScreen(_debugPathPix[i]);
-                            dl.AddLine(prev, cur, lineColor, 2.0f);
-                            prev = cur;
-                        }
+                    for (int i = 0; i < _debugPathPix.Count; i += Math.Max(1, _debugPathPix.Count / 30))
+                        dl.AddCircleFilled(ToScreen(_debugPathPix[i]), 3.0f, nodeColor);
 
-                        for (int i = 0; i < _debugPathPix.Count; i += Math.Max(1, _debugPathPix.Count / 30))
-                        {
-                            var p = ToScreen(_debugPathPix[i]);
-                            dl.AddCircleFilled(p, 3.0f, nodeColor);
-                        }
-
-                        if (_debugDrivePix != Vector2.Zero)
-                        {
-                            var dp = ToScreen(_debugDrivePix);
-                            dl.AddCircleFilled(dp, 6.0f, driveColor);
-                            dl.AddCircle(dp, 8.0f, driveColor, 16, 2.0f);
-                        }
+                    if (_debugDrivePix != Vector2.Zero)
+                    {
+                        var dp = ToScreen(_debugDrivePix);
+                        dl.AddCircleFilled(dp, 6.0f, driveColor);
+                        float t = (float)(DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+                        float pulse = 8.0f + 3.0f * (0.5f + 0.5f * MathF.Sin(t * 4.2f));
+                        dl.AddCircle(dp, pulse, driveColor, 32, 2.0f);
                     }
                 }
-                catch { /* ignore drawing errors */ }
+                catch { /* ignore */ }
+            }
+
+            if (Settings.ShowPerfOverlay)
+            {
+                ImGui.SetNextWindowBgAlpha(0.9f);
+                ImGui.Begin("FollowBuddy Perf", ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoInputs);
+                ImGui.Text($"Build: {perfLastBuildMs:F1} ms | nodes: {_debugPathPix.Count}");
+                ImGui.End();
             }
         }
 
         private IEnumerator<Wait> FollowLoop()
         {
+            long lastBuildMs = 0;
+
             while (true)
             {
                 yield return new Wait(0.05f); // ~20 Hz
 
                 try
                 {
+                    // Hotkey edge-detected toggle (works anywhere in-game)
+                    HandleToggleHotkey();
+
                     // Must be in-game to read entities/positions
                     if (Core.States.GameCurrentState is not (GameStateTypes.InGameState or GameStateTypes.EscapeState))
                     {
@@ -335,140 +321,119 @@ namespace FollowBuddy
                     var area = ig.CurrentAreaInstance;
                     var world = ig.CurrentWorldInstance;
 
-                    // --- robust & SAFE area-change detection ---
                     string areaId = world?.AreaDetails?.Id;
                     int bytesPerRow = area?.TerrainMetadata.BytesPerRow ?? -1;
                     int walkLen = area?.GridWalkableData?.Length ?? -1;
-
-                    bool haveValidFingerprint = !string.IsNullOrEmpty(areaId) && bytesPerRow > 0 && walkLen > 0;
-                    bool gridSizeChanged = _lastGridSizeUsed != Settings.PathGridSize;
-
-                    if ((haveValidFingerprint && (areaId != _lastAreaId || bytesPerRow != _lastBytesPerRow || walkLen != _lastWalkableLen))
-                        || pathfinder == null || gridSizeChanged)
-                    {
-                        pathfinder = new PathFinder(area, Math.Max(4, Settings.PathGridSize));
-                        if (haveValidFingerprint)
-                        {
-                            _lastAreaId = areaId;
-                            _lastBytesPerRow = bytesPerRow;
-                            _lastWalkableLen = walkLen;
-                        }
-                        _lastGridSizeUsed = Settings.PathGridSize;
-
-                        // Reset motion diagnostics
-                        _stuckTicks = 0;
-                        _unstickActive = false;
-                        _debugDrivePix = Vector2.Zero;
-                        _sampleLastPix = Vector2.Zero; // force re-sample
-
-                        // Start grace period to rediscover the SAME player by name in the new area.
-                        if (!string.IsNullOrWhiteSpace(selectedName))
-                            _graceUntilUtc = DateTime.UtcNow.AddSeconds(6); // grace window
-                        else
-                            _graceUntilUtc = DateTime.MinValue;
-                    }
-
-                    // Compute path / draw even if movement is off or large map is hidden.
-                    var targetEntity = FindPartyMemberByName(selectedName);
-
-                    // If we don't see the target yet but we just changed areas, keep waiting silently.
-                    if (!area.Player.TryGetComponent<Render>(out var selfRender) ||
-                        targetEntity is null ||
-                        !targetEntity.TryGetComponent<Render>(out var tgtRender))
+                    if (string.IsNullOrEmpty(areaId) || bytesPerRow <= 0 || walkLen <= 0)
                     {
                         ReleaseAllHeldKeys();
-
-                        if (!string.IsNullOrWhiteSpace(selectedName) && DateTime.UtcNow <= _graceUntilUtc)
-                        {
-                            Settings.StatusMessage = $"Waiting for {selectedName} to appear...";
-                            // Keep previous debug path on screen; skip recalculation until the target appears.
-                            continue;
-                        }
-
-                        Settings.StatusMessage = "Select a party member";
+                        Settings.StatusMessage = "Waiting for area metadata…";
                         _debugPathPix.Clear();
                         _debugDrivePix = Vector2.Zero;
                         continue;
                     }
 
-                    // Once target is present, end grace period.
-                    _graceUntilUtc = DateTime.MinValue;
+                    bool gridSizeChanged = _lastGridSizeUsed != Settings.PathGridSize;
+                    if (pathfinder == null || gridSizeChanged ||
+                        areaId != _lastAreaId || bytesPerRow != _lastBytesPerRow || walkLen != _lastWalkableLen)
+                    {
+                        pathfinder = new PathFinder(area, Math.Max(4, Settings.PathGridSize));
+                        _lastAreaId = areaId;
+                        _lastBytesPerRow = bytesPerRow;
+                        _lastWalkableLen = walkLen;
+                        _lastGridSizeUsed = Settings.PathGridSize;
+                    }
 
-                    // Build hazard (reserved for future avoidance logic)
+                    if (!area.Player.TryGetComponent<Render>(out var selfRender))
+                    {
+                        ReleaseAllHeldKeys();
+                        Settings.StatusMessage = "No player render";
+                        _debugPathPix.Clear();
+                        _debugDrivePix = Vector2.Zero;
+                        continue;
+                    }
+
+                    // target: prefer locked entity name, fallback to selected
+                    var targetEntity = FindPartyMemberByName(lockedEntityName) ?? FindPartyMemberByName(selectedName);
+                    if (targetEntity != null) lockedEntityName = GetNameOfEntity(targetEntity);
+
+                    if (targetEntity is null || !targetEntity.TryGetComponent<Render>(out var tgtRender))
+                    {
+                        ReleaseAllHeldKeys();
+                        Settings.StatusMessage = "Select a party member";
+                        _debugDrivePix = Vector2.Zero;
+                        continue;
+                    }
+
+                    // Build hazard (future soft-cost use)
                     BuildHazard(area, Settings.AvoidanceRadius);
 
-                    // Pixel-grid positions (explicit ints)
+                    // Positions (pixel-grid)
                     var selfPix = new Vector2((int)selfRender.GridPosition.X, (int)selfRender.GridPosition.Y);
                     var tgtPix = new Vector2((int)tgtRender.GridPosition.X, (int)tgtRender.GridPosition.Y);
 
-                    // trailing point behind target
+                    // trailing desired point
                     var v = selfPix - tgtPix;
                     if (v.LengthSquared() < 1e-6f) v = new Vector2(1, 0);
                     else v = Vector2.Normalize(v);
-
                     var desiredPix = tgtPix + v * Settings.FollowDistance;
 
-                    var startTile = pathfinder.PoeGridPosToPathGridPos(selfPix);
-                    var targetTile = pathfinder.PoeGridPosToPathGridPos(desiredPix);
+                    // Tiles
+                    var startTile = pathfinder.PoeToGrid(selfPix);
+                    var targetTile = pathfinder.PoeToGrid(desiredPix);
+                    var snappedTarget = pathfinder.FindNearestWalkable(targetTile, 3) ?? targetTile;
 
-                    var snappedTile = pathfinder.FindNearestWalkable(targetTile, maxRadius: 2) ?? targetTile;
+                    // Recompute path at a short cadence
+                    if (Environment.TickCount64 - lastBuildMs > 80)
+                    {
+                        perfSw.Restart();
+                        var tiles = pathfinder.FindPathAStar(startTile, snappedTarget, SoftCostAtPixGrid, out _, out _);
+                        perfLastBuildMs = (float)perfSw.Elapsed.TotalMilliseconds;
+                        lastBuildMs = Environment.TickCount64;
 
-                    // Build/ensure distance field for target
-                    foreach (var _ in pathfinder.RunFirstScan(startTile, snappedTile)) { /* build to completion */ }
+                        _debugPathPix.Clear();
+                        foreach (var t in tiles)
+                            _debugPathPix.Add(new Vector2(t.X * pathfinder.GridSize, t.Y * pathfinder.GridSize));
+                    }
 
-                    var tilePath = pathfinder.FindPath(startTile, snappedTile, startWalkable: true);
-                    if (tilePath == null || tilePath.Count == 0)
+                    if (_debugPathPix.Count == 0)
                     {
                         ReleaseAllHeldKeys();
                         Settings.StatusMessage = "No path";
-                        _debugPathPix.Clear();
                         _debugDrivePix = Vector2.Zero;
                         continue;
                     }
 
-                    // Convert to pixel-grid for overlay
-                    _debugPathPix.Clear();
-                    foreach (var t in tilePath)
-                        _debugPathPix.Add(new Vector2(t.X * pathfinder.GridSize, t.Y * pathfinder.GridSize));
-
-                    // --- Stop near destination (hold position) ---
-                    float cell = pathfinder.GridSize;
-                    float stopRadiusPix = MathF.Max(2f, cell * 0.8f);
-                    float distToDesired = Vector2.Distance(selfPix, desiredPix);
-                    if (distToDesired <= stopRadiusPix)
-                    {
-                        ReleaseAllHeldKeys();
-                        Settings.StatusMessage = $"Holding near target";
-                        _debugDrivePix = desiredPix;
-                        continue;
-                    }
-
-                    // Compute next drive node center
-                    Vector2 TileCenter(FBVector2i t) => new Vector2((t.X + 0.5f) * cell, (t.Y + 0.5f) * cell);
-
-                    int nextIdx = 0;
-                    while (nextIdx < tilePath.Count)
-                    {
-                        var center = TileCenter(tilePath[nextIdx]);
-                        if (Vector2.Distance(selfPix, center) <= cell * 0.45f) nextIdx++;
-                        else break;
-                    }
-
-                    if (nextIdx >= tilePath.Count)
-                    {
-                        ReleaseAllHeldKeys();
-                        Settings.StatusMessage = "Reached path end";
-                        _debugDrivePix = Vector2.Zero;
-                        continue;
-                    }
-
-                    var nextCenterPix = TileCenter(tilePath[nextIdx]);
-                    _debugDrivePix = nextCenterPix;
-
-                    // --- Movement (WASD) — gated only by FollowActive, Foreground, and LargeMap if required ---
+                    // --- DRIVING (tile deltas; hard-inverted Y) ---
                     bool shouldDrive = Settings.FollowActive && Core.Process.Foreground;
                     if (Settings.RequireLargeMapVisible && !ig.GameUi.LargeMap.IsVisible)
                         shouldDrive = false;
+
+                    // choose next tile relative to current coarse tile
+                    var currTile = pathfinder.PoeToGrid(selfPix);
+                    int nextIdx = 0;
+                    while (nextIdx < _debugPathPix.Count)
+                    {
+                        var t = new Vector2(_debugPathPix[nextIdx].X, _debugPathPix[nextIdx].Y);
+                        var tTile = pathfinder.PoeToGrid(t);
+                        if (tTile.X == currTile.X && tTile.Y == currTile.Y) { nextIdx++; continue; }
+                        break;
+                    }
+                    if (nextIdx >= _debugPathPix.Count) nextIdx = _debugPathPix.Count - 1;
+                    var nextPix = _debugPathPix[nextIdx];
+                    _debugDrivePix = new Vector2(nextPix.X + pathfinder.GridSize * 0.5f, nextPix.Y + pathfinder.GridSize * 0.5f);
+
+                    // Stop near destination center
+                    float stopRadiusPix = MathF.Max(1f, pathfinder.GridSize * Settings.StopRadiusMult);
+                    var finalCenter = new Vector2(
+                        _debugPathPix[^1].X + pathfinder.GridSize * 0.5f,
+                        _debugPathPix[^1].Y + pathfinder.GridSize * 0.5f);
+                    if (Vector2.Distance(selfPix, finalCenter) <= stopRadiusPix)
+                    {
+                        ReleaseAllHeldKeys();
+                        Settings.StatusMessage = "Arrived";
+                        continue;
+                    }
 
                     if (!shouldDrive)
                     {
@@ -477,169 +442,98 @@ namespace FollowBuddy
                         continue;
                     }
 
-                    // Hardcoded inverted Y (screen Y grows downward)
-                    float eps = MathF.Max(1f, cell * 0.15f);
+                    // Use TILE deltas with hard-inverted Y mapping
+                    var nextTile = pathfinder.PoeToGrid(nextPix);
+                    int dx = Math.Sign(nextTile.X - currTile.X);
+                    int dy = Math.Sign(nextTile.Y - currTile.Y);
 
-                    bool wantW = nextCenterPix.Y > selfPix.Y + eps; // inverted
-                    bool wantS = nextCenterPix.Y < selfPix.Y - eps; // inverted
-                    bool wantA = nextCenterPix.X < selfPix.X - eps;
-                    bool wantD = nextCenterPix.X > selfPix.X + eps;
+                    var desired = new HashSet<ushort>(4);
+                    if (dy > 0) desired.Add(SC_W); // inverted: visual down -> W
+                    if (dy < 0) desired.Add(SC_S); // inverted: visual up   -> S
+                    if (dx < 0) desired.Add(SC_A);
+                    if (dx > 0) desired.Add(SC_D);
 
-                    // --- Stuck detection (sample every ~350ms) ---
-                    DateTime now = DateTime.UtcNow;
-                    if (_sampleNextCheckUtc == DateTime.MinValue)
+                    if (DateTime.UtcNow >= nextInputUtc)
                     {
-                        _sampleLastPix = selfPix;
-                        _sampleNextCheckUtc = now.AddMilliseconds(350);
-                    }
-                    else if (now >= _sampleNextCheckUtc)
-                    {
-                        float moved = Vector2.Distance(selfPix, _sampleLastPix);
-                        bool tryingToMove = wantW || wantA || wantS || wantD || _unstickActive;
-                        float minProgress = MathF.Max(1f, cell * 0.15f);
-
-                        if (tryingToMove && moved < minProgress)
-                            _stuckTicks++;
-                        else
-                            _stuckTicks = 0;
-
-                        _sampleLastPix = selfPix;
-                        _sampleNextCheckUtc = now.AddMilliseconds(350);
-                    }
-
-                    // Trigger unstick if stuck
-                    if (!_unstickActive && _stuckTicks >= 3) // ~1s of no movement while trying
-                        BeginUnstick(now);
-
-                    // If unstick active, override desired keys with a wiggle pattern
-                    if (_unstickActive)
-                    {
-                        var phase = now < _unstickPhaseSwapUtc ? _unstickPhase1 : _unstickPhase2;
-                        wantW = phase.W; wantA = phase.A; wantS = phase.S; wantD = phase.D;
-
-                        if (now >= _unstickUntilUtc)
-                        {
-                            _unstickActive = false;
-                            _stuckTicks = 0;
-                            ReleaseAllHeldKeys();
-                        }
-                    }
-
-                    if (now >= nextInputUtc)
-                    {
-                        // Release undesired keys first
-                        MaybeKeyUp(!wantW, SC_W);
-                        MaybeKeyUp(!wantA, SC_A);
-                        MaybeKeyUp(!wantS, SC_S);
-                        MaybeKeyUp(!wantD, SC_D);
-
-                        // Press desired keys (allow diagonals)
-                        MaybeKeyDown(wantW, SC_W);
-                        MaybeKeyDown(wantA, SC_A);
-                        MaybeKeyDown(wantS, SC_S);
-                        MaybeKeyDown(wantD, SC_D);
+                        AtomicUpdateKeys(desired);
 
                         int jitter = Settings.KeyJitterMs > 0
-                            ? rng.Next(-Settings.KeyJitterMs, Settings.KeyJitterMs + 1)
+                            ? Random.Shared.Next(-Settings.KeyJitterMs, Settings.KeyJitterMs + 1)
                             : 0;
                         int delay = Math.Max(1, Settings.KeyRepeatMs + jitter);
-                        nextInputUtc = now.AddMilliseconds(delay);
+                        nextInputUtc = DateTime.UtcNow.AddMilliseconds(delay);
                     }
 
-                    Settings.StatusMessage = _unstickActive
-                        ? $"Unsticking..."
-                        : $"Following {selectedName} (WASD)";
+                    Settings.StatusMessage = $"Following {lockedEntityName}";
                 }
                 catch (Exception ex)
                 {
                     ReleaseAllHeldKeys();
                     Settings.StatusMessage = $"Error: {ex.Message}";
-                    _debugPathPix.Clear(); _debugDrivePix = Vector2.Zero;
-                    _unstickActive = false; _stuckTicks = 0;
-                    _graceUntilUtc = DateTime.MinValue;
+                    _debugDrivePix = Vector2.Zero;
                 }
             }
         }
 
-        private void BeginUnstick(DateTime now)
+        // Hotkey handler (edge-detected)
+        private void HandleToggleHotkey()
         {
-            _unstickActive = true;
-
-            // Create two phases: e.g., W+A then W+D (remember inverted-Y logic already handled by wantW/S usage)
-            // Randomize to avoid predictable patterns.
-            bool up = rng.NextDouble() < 0.6; // prefer moving "forward"
-            bool leftFirst = rng.NextDouble() < 0.5;
-
-            if (up)
+            short state = GetAsyncKeyState(Settings.ToggleKeyVK);
+            bool isDown = (state & 0x8000) != 0;
+            if (isDown && !_prevToggleDown)
             {
-                _unstickPhase1 = leftFirst ? (W: true, A: true, S: false, D: false) : (W: true, A: false, S: false, D: true);
-                _unstickPhase2 = leftFirst ? (W: true, A: false, S: false, D: true) : (W: true, A: true, S: false, D: false);
+                Settings.FollowActive = !Settings.FollowActive;
+                Settings.StatusMessage = Settings.FollowActive ? "Follow: ON" : "Follow: OFF";
+                if (!Settings.FollowActive)
+                {
+                    ReleaseAllHeldKeys();
+                    _debugDrivePix = Vector2.Zero;
+                }
+                nextInputUtc = DateTime.UtcNow.AddMilliseconds(Math.Max(1, Settings.KeyRepeatMs));
             }
-            else
-            {
-                _unstickPhase1 = leftFirst ? (W: false, A: true, S: true, D: false) : (W: false, A: false, S: true, D: true);
-                _unstickPhase2 = leftFirst ? (W: false, A: false, S: true, D: true) : (W: false, A: true, S: true, D: false);
-            }
-
-            int durMs = rng.Next(800, 1400);      // duration
-            _unstickUntilUtc = now.AddMilliseconds(durMs);
-            _unstickPhaseSwapUtc = now.AddMilliseconds(durMs / 2);
-
-            // Reset sample window so we don't instantly declare stuck again
-            _sampleLastPix = Vector2.Zero;
-            _sampleNextCheckUtc = now.AddMilliseconds(350);
-            _stuckTicks = 0;
+            _prevToggleDown = isDown;
         }
 
-        // --- Party helpers ---
+        // === Helpers ===
 
-        private List<string> GetPartyNames(bool excludeSelf)
+        private string GetNameOfEntity(Entity e)
         {
-            var names = new List<string>();
-            var area = Core.States.InGameStateObject.CurrentAreaInstance;
-
-            string selfName = null;
-            if (area.Player.TryGetComponent<Player>(out var selfP)) selfName = selfP.Name;
-
-            foreach (var kv in area.AwakeEntities)
-            {
-                var e = kv.Value;
-                if (e.EntityType != EntityTypes.Player) continue;
-                if (!e.TryGetComponent<Player>(out var pc)) continue;
-                if (excludeSelf && pc.Name == selfName) continue;
-                if (e.EntitySubtype == EntitySubtypes.PlayerOther && !string.IsNullOrWhiteSpace(pc.Name))
-                    names.Add(pc.Name);
-            }
-
-            names.Sort(StringComparer.OrdinalIgnoreCase);
-            // IMPORTANT: Do NOT override selectedName if it isn't present yet (area change grace).
-            // Only auto-select when nothing is selected.
-            if (string.IsNullOrWhiteSpace(selectedName) && names.Count > 0)
-                selectedName = names[0];
-
-            return names;
+            if (e.TryGetComponent<Player>(out var pc)) return pc.Name ?? "";
+            return "";
         }
 
-        private Entity FindPartyMemberByName(string name)
+        private IEnumerable<Vector2> CatmullRom(List<Vector2> pts, int samplesPerSeg)
         {
-            if (string.IsNullOrWhiteSpace(name)) return null;
-            var area = Core.States.InGameStateObject.CurrentAreaInstance;
-
-            foreach (var kv in area.AwakeEntities)
+            if (pts.Count < 4) { foreach (var p in pts) yield return p; yield break; }
+            for (int i = 0; i < pts.Count - 3; i++)
             {
-                var e = kv.Value;
-                if (e.EntityType != EntityTypes.Player || e.EntitySubtype != EntitySubtypes.PlayerOther) continue;
-                if (e.TryGetComponent<Player>(out var pc) && pc.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                    return e;
-            }
-            return null;
-        }
+                var p0 = pts[i];
+                var p1 = pts[i + 1];
+                var p2 = pts[i + 2];
+                var p3 = pts[i + 3];
 
-        // --- Hazard (monster avoidance) ---
+                for (int s = 0; s < samplesPerSeg; s++)
+                {
+                    float t = s / (float)samplesPerSeg;
+                    float t2 = t * t;
+                    float t3 = t2 * t;
+
+                    var res =
+                        0.5f * ((2 * p1) +
+                        (-p0 + p2) * t +
+                        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+                        (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+
+                    yield return res;
+                }
+            }
+            yield return pts[^2];
+            yield return pts[^1];
+        }
 
         private void BuildHazard(AreaInstance area, int radius)
         {
-            hazard.Clear();
+            hazardPix.Clear();
             if (radius <= 0) return;
 
             foreach (var kv in area.AwakeEntities)
@@ -658,134 +552,153 @@ namespace FollowBuddy
                     {
                         int dx = x - cx, dy = y - cy;
                         if (dx * dx + dy * dy <= r2)
-                            hazard.Add((x, y));
+                            hazardPix.Add((x, y));
                     }
                 }
             }
         }
 
-        // --- Hotkey toggle ---
-
-        private void HandleToggleHotkey()
+        private float SoftCostAtPixGrid(FBVector2i tile, int cellSize)
         {
-            short state = GetAsyncKeyState(Settings.ToggleKeyVK);
-            bool isDown = (state & 0x8000) != 0;
-            if (isDown && !prevToggleDown)
+            // placeholder for future hazard soft-cost (very light)
+            int px = tile.X * cellSize + cellSize / 2;
+            int py = tile.Y * cellSize + cellSize / 2;
+
+            foreach (var (hx, hy) in hazardPix)
             {
-                Settings.FollowActive = !Settings.FollowActive;
-                Settings.StatusMessage = Settings.FollowActive ? "Follow: ON" : "Follow: OFF";
-                if (!Settings.FollowActive) { ReleaseAllHeldKeys(); _debugDrivePix = Vector2.Zero; }
-                nextInputUtc = DateTime.UtcNow.AddMilliseconds(Math.Max(1, Settings.KeyRepeatMs));
+                int dx = hx - px, dy = hy - py;
+                if (dx * dx + dy * dy <= (cellSize * cellSize)) return 5f;
             }
-            prevToggleDown = isDown;
+            return 0f;
+        }
+
+        private List<string> GetPartyNames(bool excludeSelf)
+        {
+            var names = new List<string>();
+            var area = Core.States.InGameStateObject.CurrentAreaInstance;
+
+            string selfName = null;
+            if (area?.Player != null && area.Player.TryGetComponent<Player>(out var selfP)) selfName = selfP.Name;
+
+            foreach (var kv in area.AwakeEntities)
+            {
+                var e = kv.Value;
+                if (e.EntityType != EntityTypes.Player) continue;
+                if (!e.TryGetComponent<Player>(out var pc)) continue;
+                if (excludeSelf && pc.Name == selfName) continue;
+                if (e.EntitySubtype == EntitySubtypes.PlayerOther && !string.IsNullOrWhiteSpace(pc.Name))
+                    names.Add(pc.Name);
+            }
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return names;
+        }
+
+        private Entity FindPartyMemberByName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            var area = Core.States.InGameStateObject.CurrentAreaInstance;
+
+            foreach (var kv in area.AwakeEntities)
+            {
+                var e = kv.Value;
+                if (e.EntityType != EntityTypes.Player || e.EntitySubtype != EntitySubtypes.PlayerOther) continue;
+                if (e.TryGetComponent<Player>(out var pc) && pc.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    return e;
+            }
+            return null;
+        }
+
+        // --- Input (atomic) ---
+
+        private readonly ushort SC_W = 0x11;
+        private readonly ushort SC_A = 0x1E;
+        private readonly ushort SC_S = 0x1F;
+        private readonly ushort SC_D = 0x20;
+
+        private void AtomicUpdateKeys(HashSet<ushort> desired)
+        {
+            foreach (var sc in heldScancodes.ToArray())
+                if (!desired.Contains(sc)) { input.KeyUp(sc); heldScancodes.Remove(sc); }
+
+            foreach (var sc in desired)
+                if (!heldScancodes.Contains(sc)) { input.KeyDown(sc); heldScancodes.Add(sc); }
         }
 
         private void ReleaseAllHeldKeys()
         {
             if (heldScancodes.Count == 0) return;
             foreach (var sc in heldScancodes.ToArray())
-                KeyUpSc(sc);
+                input.KeyUp(sc);
             heldScancodes.Clear();
         }
 
-        private void MaybeKeyDown(bool want, ushort sc)
+        private interface IInputDriver { void KeyDown(ushort sc); void KeyUp(ushort sc); }
+
+        private sealed class PreviewInputDriver : IInputDriver
         {
-            if (!want) return;
-            if (heldScancodes.Contains(sc)) return;
-            KeyDownSc(sc);
-            heldScancodes.Add(sc);
+            public void KeyDown(ushort sc) { /* no-op */ }
+            public void KeyUp(ushort sc) { /* no-op */ }
         }
 
-        private void MaybeKeyUp(bool release, ushort sc)
+        private sealed class Win32InputDriver : IInputDriver
         {
-            if (!release) return;
-            if (!heldScancodes.Contains(sc)) return;
-            KeyUpSc(sc);
-            heldScancodes.Remove(sc);
-        }
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-        // --- Win32 input (keyboard via scan codes) ---
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
-        [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int vKey);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct INPUT
-        {
-            public uint type; // 1 = INPUT_KEYBOARD
-            public InputUnion U;
-        }
-
-        [StructLayout(LayoutKind.Explicit)]
-        private struct InputUnion
-        {
-            [FieldOffset(0)] public MOUSEINPUT mi;
-            [FieldOffset(0)] public KEYBDINPUT ki;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MOUSEINPUT
-        {
-            public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct KEYBDINPUT
-        {
-            public ushort wVk;
-            public ushort wScan;
-            public uint dwFlags;
-            public uint time;
-            public IntPtr dwExtraInfo;
-        }
-
-        private const uint INPUT_KEYBOARD = 1;
-        private const uint KEYEVENTF_KEYUP = 0x0002;
-        private const uint KEYEVENTF_SCANCODE = 0x0008;
-
-        // Scan codes for WASD
-        private const ushort SC_W = 0x11;
-        private const ushort SC_A = 0x1E;
-        private const ushort SC_S = 0x1F;
-        private const ushort SC_D = 0x20;
-
-        private void KeyDownSc(ushort sc)
-        {
-            var inp = new INPUT
+            [StructLayout(LayoutKind.Sequential)]
+            private struct INPUT
             {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
-                {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = sc,
-                        dwFlags = KEYEVENTF_SCANCODE
-                    }
-                }
-            };
-            SendInput(1, new[] { inp }, Marshal.SizeOf<INPUT>());
-        }
+                public uint type; // 1 = INPUT_KEYBOARD
+                public InputUnion U;
+            }
 
-        private void KeyUpSc(ushort sc)
-        {
-            var inp = new INPUT
+            [StructLayout(LayoutKind.Explicit)]
+            private struct InputUnion
             {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
+                [FieldOffset(0)] public MOUSEINPUT mi;
+                [FieldOffset(0)] public KEYBDINPUT ki;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct MOUSEINPUT
+            {
+                public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct KEYBDINPUT
+            {
+                public ushort wVk;
+                public ushort wScan;
+                public uint dwFlags;
+                public uint time;
+                public IntPtr dwExtraInfo;
+            }
+
+            private const uint INPUT_KEYBOARD = 1;
+            private const uint KEYEVENTF_KEYUP = 0x0002;
+            private const uint KEYEVENTF_SCANCODE = 0x0008;
+
+            public void KeyDown(ushort sc)
+            {
+                var inp = new INPUT
                 {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = sc,
-                        dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
-                    }
-                }
-            };
-            SendInput(1, new[] { inp }, Marshal.SizeOf<INPUT>());
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = sc, dwFlags = KEYEVENTF_SCANCODE } }
+                };
+                SendInput(1, new[] { inp }, Marshal.SizeOf<INPUT>());
+            }
+
+            public void KeyUp(ushort sc)
+            {
+                var inp = new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = sc, dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP } }
+                };
+                SendInput(1, new[] { inp }, Marshal.SizeOf<INPUT>());
+            }
         }
     }
 }
